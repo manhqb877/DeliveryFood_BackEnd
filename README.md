@@ -108,10 +108,13 @@ VIETMAP_API_KEY=your-vietmap-api-key
 # =====================================================================
 # CỔNG THANH TOÁN TỰ ĐỘNG VIETQR (SePay)
 # =====================================================================
-SEPAY_BANK_NAME=MBBank
-SEPAY_ACCOUNT_NUMBER=025452790502
-SEPAY_ACCOUNT_HOLDER=NGUYEN THAI AN
+
 SEPAY_API_TOKEN=your-sepay-api-token
+SEPAY_BANK_NAME=MBBank
+SEPAY_ACCOUNT_NUMBER=0823787751
+SEPAY_ACCOUNT_HOLDER=HOANG NGUYEN DUC MANH
+SEPAY_API_TOKEN=your-sepay-api-token
+
 
 # =====================================================================
 # AI AGENT SERVICE (Gemini / Anthropic)
