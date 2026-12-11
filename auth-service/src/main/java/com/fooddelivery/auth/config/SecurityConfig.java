@@ -35,6 +35,7 @@ public class SecurityConfig {
             "/auth/shops/register",
             "/auth/shops/*",
             "/auth/login",
+            "/auth/google",
             "/auth/refresh",
             "/auth/forgot-password/**",
             "/v3/api-docs/**",
