@@ -153,6 +153,14 @@ async def handle_add_to_cart(tool_input: Dict[str, Any], state: SessionState) ->
                     tool_input["item_id"] = str(m_item.get("item_id"))
                     break
 
+    # Không xác định được món thật (id số + giá > 0) → KHÔNG thêm "món ma" 0đ vào giỏ
+    if not str(tool_input.get("item_id", "")).strip().isdigit() or unit_price <= 0.0 or not found_shop_id:
+        return {
+            "success": False,
+            "error": "Không lấy được thông tin món/giá từ hệ thống (có thể do mạng chập chờn). "
+                     "Chưa thêm vào giỏ — hãy báo khách thử lại sau giây lát.",
+        }
+
     if found_shop_id:
         state.cart.shop_id = str(found_shop_id)
 
@@ -202,6 +210,53 @@ async def handle_add_to_cart(tool_input: Dict[str, Any], state: SessionState) ->
     }
 
 
+async def _sync_line_to_backend(state: SessionState, item: CartItem, new_qty: int) -> bool:
+    """
+    Đồng bộ thay đổi số lượng (hoặc xoá khi new_qty == 0) của 1 dòng giỏ AI sang
+    giỏ thật trong order-service, để trang Giỏ hàng trên web khớp với lời chatbot.
+    Trả về True nếu backend đã được cập nhật.
+    """
+    import logging
+    from app.clients.order_service_client import OrderServiceClient
+
+    log = logging.getLogger(__name__)
+    if not (state.user_id or state.guest_session_id):
+        return False
+    try:
+        client = OrderServiceClient(base_url=settings.order_service_url, jwt=state.user_jwt)
+        line = await client.find_backend_cart_item(
+            item.item_id, user_id=state.user_id, guest_session_id=state.guest_session_id, note=item.note
+        )
+        if line is None:
+            if new_qty <= 0:
+                return True  # không có gì để xoá
+            # Dòng chưa tồn tại ở backend (vd. lần add trước sync lỗi) → thêm mới
+            shop_id_int = int(state.cart.shop_id) if state.cart.shop_id and str(state.cart.shop_id).isdigit() else 1
+            cart_id = await client.sync_cart_to_order_service(
+                shop_id=shop_id_int,
+                items=[{
+                    "item_id": item.item_id,
+                    "item_name": item.item_name,
+                    "unit_price": item.unit_price,
+                    "quantity": new_qty,
+                    "note": item.note,
+                }],
+                user_id=state.user_id,
+                guest_session_id=state.guest_session_id,
+            )
+            return cart_id is not None
+        if new_qty <= 0:
+            return await client.remove_backend_cart_item(
+                int(line["id"]), user_id=state.user_id, guest_session_id=state.guest_session_id
+            )
+        return await client.update_backend_cart_item(
+            int(line["id"]), new_qty, user_id=state.user_id, guest_session_id=state.guest_session_id
+        )
+    except Exception as e:
+        log.warning(f"[CartTools] Failed to sync cart line {item.item_id} to order-service: {e}")
+        return False
+
+
 async def handle_update_cart_item(tool_input: Dict[str, Any], state: SessionState) -> Dict[str, Any]:
     cart_item_id = tool_input["cart_item_id"]
     item = next((i for i in state.cart.items if i.cart_item_id == cart_item_id), None)
@@ -209,41 +264,58 @@ async def handle_update_cart_item(tool_input: Dict[str, Any], state: SessionStat
     if item is None:
         return {"success": False, "error": f"Không tìm thấy dòng {cart_item_id} trong giỏ hàng"}
 
-    new_qty = tool_input.get("quantity", item.quantity)
-    if new_qty == 0:
+    new_qty = int(tool_input.get("quantity", item.quantity))
+    if "note" in tool_input:
+        item.note = tool_input["note"]
+    synced = await _sync_line_to_backend(state, item, new_qty)
+
+    if new_qty <= 0:
         state.cart.items = [i for i in state.cart.items if i.cart_item_id != cart_item_id]
         msg = f"Đã xoá {item.item_name or item.item_id} khỏi giỏ"
     else:
         item.quantity = new_qty
         if "topping_ids" in tool_input:
             item.topping_ids = tool_input["topping_ids"]
-        if "note" in tool_input:
-            item.note = tool_input["note"]
-        msg = f"Đã cập nhật {item.item_name or item.item_id}"
+        msg = f"Đã cập nhật {item.item_name or item.item_id} thành {new_qty} phần"
 
     state.order_confirmed = False
     state.cart_updated = True
     state.rotate_idempotency_key()
-    return {"success": True, "message": msg}
+    result = {"success": True, "message": msg, "synced_to_web_cart": synced}
+    if not synced:
+        result["warning"] = "Giỏ hàng trên web có thể chưa được cập nhật — hãy báo khách kiểm tra lại giỏ hàng."
+    return result
 
 
 async def handle_remove_from_cart(tool_input: Dict[str, Any], state: SessionState) -> Dict[str, Any]:
     cart_item_id = tool_input["cart_item_id"]
-    before = len(state.cart.items)
-    state.cart.items = [i for i in state.cart.items if i.cart_item_id != cart_item_id]
-    removed = before - len(state.cart.items)
-
-    if removed == 0:
+    item = next((i for i in state.cart.items if i.cart_item_id == cart_item_id), None)
+    if item is None:
         return {"success": False, "error": "Không tìm thấy món trong giỏ"}
+
+    synced = await _sync_line_to_backend(state, item, 0)
+    state.cart.items = [i for i in state.cart.items if i.cart_item_id != cart_item_id]
 
     state.order_confirmed = False
     state.cart_updated = True
     state.rotate_idempotency_key()
-    return {"success": True, "message": "Đã xoá khỏi giỏ hàng"}
+    result = {"success": True, "message": "Đã xoá khỏi giỏ hàng", "synced_to_web_cart": synced}
+    if not synced:
+        result["warning"] = "Giỏ hàng trên web có thể chưa được cập nhật — hãy báo khách kiểm tra lại giỏ hàng."
+    return result
 
 
 async def handle_view_cart(tool_input: Dict[str, Any], state: SessionState) -> Dict[str, Any]:
     cart = state.cart
+    fee_info = await _estimate_delivery_fee(state)
+    display = cart.to_display_text()
+    if cart.items:
+        if fee_info and fee_info.get("delivery_fee") is not None:
+            km = f" ({fee_info['distance_km']} km)" if fee_info.get("distance_km") else ""
+            display += (f"\nPhí ship ước tính{km}: {fee_info['delivery_fee']:,.0f}đ"
+                        f"\n**Tổng dự kiến: {cart.total + fee_info['delivery_fee']:,.0f}đ**")
+        else:
+            display += "\n(Chưa gồm phí ship — phí tính theo km khi chốt địa chỉ giao)"
     return {
         "items": [
             {
@@ -262,8 +334,32 @@ async def handle_view_cart(tool_input: Dict[str, Any], state: SessionState) -> D
         "discount_amount": cart.discount_amount,
         "subtotal": cart.subtotal,
         "total": cart.total,
-        "display_text": cart.to_display_text(),
+        "total_note": "total = tiền món - giảm giá, CHƯA gồm phí ship",
+        "delivery_fee_estimate": (fee_info or {}).get("delivery_fee"),
+        "distance_km": (fee_info or {}).get("distance_km"),
+        "display_text": display,
     }
+
+
+async def _estimate_delivery_fee(state: SessionState):
+    """Ước tính phí ship theo địa chỉ mặc định (cùng công thức backend)."""
+    from app.agent.tools.user_tools import default_coords, handle_get_user_addresses
+    from app.clients.order_service_client import OrderServiceClient
+    if not state.cart.items or not (state.cart.shop_id and str(state.cart.shop_id).isdigit()):
+        return None
+    if not state.saved_addresses and state.user_jwt:
+        try:
+            await handle_get_user_addresses({}, state)
+        except Exception:
+            pass
+    coords = default_coords(state)
+    if not coords:
+        return None
+    q = await OrderServiceClient(base_url=settings.order_service_url, jwt=state.user_jwt).quote_delivery_fee(
+        int(state.cart.shop_id), coords[0], coords[1])
+    if not q or q.get("outOfRange"):
+        return None
+    return {"delivery_fee": float(q.get("deliveryFee") or 0), "distance_km": q.get("distanceKm"), "address": coords[2]}
 
 
 async def handle_apply_promotion(tool_input: Dict[str, Any], state: SessionState) -> Dict[str, Any]:

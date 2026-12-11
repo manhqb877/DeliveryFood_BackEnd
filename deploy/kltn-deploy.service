@@ -1,0 +1,9 @@
+[Unit]
+Description=KLTN DeliveryFood auto-deploy (pull main & rebuild)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+ExecStart=/home/ubuntu/app/DeliveryFood_BackEnd/deploy/deploy.sh

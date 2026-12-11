@@ -15,6 +15,8 @@ public interface DeliveryRepository extends JpaRepository<Delivery, Long> {
 
     Optional<Delivery> findByOrderId(Long orderId);
 
+    java.util.List<Delivery> findByPaymentMethodIsNull();
+
     List<Delivery> findByShipperIdAndStatusIn(Long shipperId, List<DeliveryStatus> statuses);
 
     List<Delivery> findByShipperId(Long shipperId);

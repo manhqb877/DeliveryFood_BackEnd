@@ -11,6 +11,7 @@ from app.clients.order_service_client import OrderServiceClient
 from app.clients.payment_service_client import PaymentServiceClient
 from app.config import settings
 from app.session.models import CartSnapshot, SessionState
+from app.agent.tools.user_tools import resolve_delivery_address
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +80,8 @@ async def handle_create_order(tool_input: Dict[str, Any], state: SessionState) -
     if state.cart.shop_id and str(state.cart.shop_id).isdigit():
         shop_id_int = int(state.cart.shop_id)
 
-    delivery_addr = tool_input.get("delivery_address") or "Địa chỉ giao hàng"
+    # Gắn toạ độ của địa chỉ đã lưu → backend tính phí ship đúng km (đúng số tiền QR)
+    delivery_addr = await resolve_delivery_address(state, tool_input.get("delivery_address"))
     raw_pm = str(tool_input.get("payment_method") or "COD").upper()
     is_online_qr = raw_pm in ["SEPAY", "VIETQR", "ONLINE", "QR", "CHUYEN_KHOAN"]
     actual_payment_method = "ONLINE" if is_online_qr else "COD"
@@ -109,6 +111,22 @@ async def handle_create_order(tool_input: Dict[str, Any], state: SessionState) -
             "delivery_address": delivery_addr if isinstance(delivery_addr, str) else delivery_addr.get("fullAddress", ""),
             "items_count": len(state.cart.items),
         }
+        raw = result.get("raw") or {}
+        def _f(k):
+            try:
+                return float(raw.get(k) or 0)
+            except (TypeError, ValueError):
+                return 0.0
+        # Số tiền CHUẨN do backend tính = đúng số tiền trên mã QR
+        result["payment_summary"] = {
+            "tien_mon": _f("subtotal"),
+            "phi_ship": _f("deliveryFee"),
+            "khoang_cach_km": raw.get("distanceKm"),
+            "giam_gia": _f("discountAmount"),
+            "tong_thanh_toan": total_amt,
+            "ghi_chu": "Hãy báo khách đúng các con số này; tổng thanh toán = số tiền trong mã QR.",
+        }
+        result.pop("raw", None)
         state.last_order_id = str(oid)
         state.last_order_info = order_info
         state.cart_updated = True

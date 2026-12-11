@@ -153,6 +153,25 @@ public class Delivery {
     @Column(name = "batch_sequence")
     private Short batchSequence;
 
+    // Phí ship & phí dùng app (ddl-auto: update tự thêm cột)
+    @Column(name = "payment_method", length = 20)
+    private String paymentMethod; // COD | ONLINE | WALLET
+
+    @Column(name = "shipping_fee", precision = 12, scale = 2)
+    private BigDecimal shippingFee; // Phí ship khách trả (tính theo km)
+
+    @Column(name = "distance_km", precision = 6, scale = 2)
+    private BigDecimal distanceKm;
+
+    @Column(name = "shipper_app_fee_rate", precision = 5, scale = 2)
+    private BigDecimal shipperAppFeeRate; // % phí dùng app chốt lúc shipper nhận đơn
+
+    @Column(name = "shipper_app_fee", precision = 12, scale = 2)
+    private BigDecimal shipperAppFee; // Phí dùng app sàn thu của shipper
+
+    @Column(name = "shipper_earning", precision = 12, scale = 2)
+    private BigDecimal shipperEarning; // Thu nhập thực nhận = shippingFee - shipperAppFee
+
     // COD
     @Column(name = "cod_amount", precision = 12, scale = 2)
     private BigDecimal codAmount;

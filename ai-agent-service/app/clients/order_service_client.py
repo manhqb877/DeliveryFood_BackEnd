@@ -30,6 +30,21 @@ class OrderServiceClient:
         self.base_url = base_url.rstrip("/")
         self.jwt = jwt
 
+    async def quote_delivery_fee(self, shop_id: int, lat: Optional[float], lng: Optional[float]) -> Optional[Dict[str, Any]]:
+        """GET /orders/delivery-fee/quote — phí ship theo km (cùng công thức backend dùng khi tạo đơn)."""
+        params: Dict[str, Any] = {"shopId": shop_id}
+        if lat is not None and lng is not None:
+            params["lat"] = lat
+            params["lng"] = lng
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
+                resp = await client.get(f"{self.base_url}/orders/delivery-fee/quote", params=params)
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception as e:
+            logger.warning(f"[OrderClient] quote_delivery_fee error: {e}")
+        return None
+
     async def sync_cart_to_order_service(
         self,
         shop_id: int,
@@ -89,6 +104,83 @@ class OrderServiceClient:
                 except Exception as ex:
                     logger.warning(f"[OrderClient] Error syncing item {it} to cart: {ex}")
         return cart_id
+
+    # ── Đồng bộ sửa/xoá dòng giỏ hàng với order-service ─────────────────
+    def _owner_params(self, user_id: Optional[int], guest_session_id: Optional[int]) -> Dict[str, Any]:
+        params: Dict[str, Any] = {}
+        if user_id:
+            params["userId"] = user_id
+        elif guest_session_id:
+            params["guestSessionId"] = guest_session_id
+        return params
+
+    async def find_backend_cart_item(
+        self,
+        item_id: str,
+        user_id: Optional[int] = None,
+        guest_session_id: Optional[int] = None,
+        note: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Tìm dòng CartItem thật (GET /carts/all) theo itemId; ưu tiên dòng trùng ghi chú."""
+        params = self._owner_params(user_id, guest_session_id)
+        if not params:
+            return None
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.get(f"{self.base_url}/carts/all", params=params, headers=_headers(self.jwt))
+            if resp.status_code != 200:
+                logger.warning(f"[OrderClient] GET /carts/all -> {resp.status_code}")
+                return None
+            carts = resp.json().get("data") or []
+        matches = [
+            ci
+            for cart in carts
+            for ci in (cart.get("items") or [])
+            if str(ci.get("itemId")) == str(item_id)
+        ]
+        if not matches:
+            return None
+        same_note = [ci for ci in matches if (ci.get("itemNote") or "") == (note or "")]
+        return (same_note or matches)[0]
+
+    async def update_backend_cart_item(
+        self,
+        cart_item_id: int,
+        quantity: int,
+        user_id: Optional[int] = None,
+        guest_session_id: Optional[int] = None,
+        note: Optional[str] = None,
+    ) -> bool:
+        body: Dict[str, Any] = {"quantity": quantity}
+        if note is not None:
+            body["itemNote"] = note
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.patch(
+                f"{self.base_url}/carts/items/{cart_item_id}",
+                params=self._owner_params(user_id, guest_session_id),
+                json=body,
+                headers=_headers(self.jwt),
+            )
+        ok = resp.status_code == 200 and (resp.json().get("status") in (None, 200))
+        if not ok:
+            logger.warning(f"[OrderClient] PATCH cart item {cart_item_id} -> {resp.status_code} {resp.text[:200]}")
+        return ok
+
+    async def remove_backend_cart_item(
+        self,
+        cart_item_id: int,
+        user_id: Optional[int] = None,
+        guest_session_id: Optional[int] = None,
+    ) -> bool:
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.delete(
+                f"{self.base_url}/carts/items/{cart_item_id}",
+                params=self._owner_params(user_id, guest_session_id),
+                headers=_headers(self.jwt),
+            )
+        ok = resp.status_code == 200 and (resp.json().get("status") in (None, 200))
+        if not ok:
+            logger.warning(f"[OrderClient] DELETE cart item {cart_item_id} -> {resp.status_code} {resp.text[:200]}")
+        return ok
 
     async def create_order(
         self,

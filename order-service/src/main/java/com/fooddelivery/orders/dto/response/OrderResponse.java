@@ -25,6 +25,8 @@ public class OrderResponse {
     
     private BigDecimal subtotal;
     private BigDecimal deliveryFee;
+    private BigDecimal distanceKm;
+    private String escrowStatus; // HELD (sàn đang tạm giữ tiền) | RELEASED (đã giải ngân cho quán/shipper) | REFUND (cần hoàn tiền) | NONE
     private BigDecimal discountAmount;
     private BigDecimal totalAmount;
     

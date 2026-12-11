@@ -1,0 +1,15 @@
+# DOMAIN = <ip-dạng-gạch>.sslip.io  (vd 3-104-1-2.sslip.io) — Let's Encrypt cấp HTTPS tự động
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy delivery-web:3001
+}
+
+api.{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy delivery-api-gateway:8080
+}
+
+admin.{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy delivery-dashboard:80
+}

@@ -1,0 +1,58 @@
+# Dùng trên server AWS:  docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml up -d --build
+# Bổ sung: web (Next.js), dashboard (Vite), Caddy (HTTPS tự động qua sslip.io) + tự khởi động lại khi bật máy.
+x-restart: &restart
+  restart: unless-stopped
+
+services:
+  delivery-zookeeper: *restart
+  delivery-kafka: *restart
+  delivery-redis: *restart
+  eureka-server: *restart
+  api-gateway: *restart
+  auth-service: *restart
+  core-service: *restart
+  order-service: *restart
+  tracking-service: *restart
+  payment-service: *restart
+  notification-service: *restart
+  analytics-service: *restart
+  ai-agent-service: *restart
+
+  web:
+    build:
+      context: ../DeliveryFood_FrontEnd/apps/web
+      args:
+        NEXT_PUBLIC_API_URL: https://api.${DOMAIN}/api/v1
+        NEXT_PUBLIC_AI_AGENT_URL: https://api.${DOMAIN}
+    container_name: delivery-web
+    restart: unless-stopped
+    networks: [delivery-net]
+
+  dashboard:
+    build:
+      context: ../DeliveryFood_FrontEnd/Delivery_Dashboard
+      args:
+        VITE_API_URL: https://api.${DOMAIN}
+    container_name: delivery-dashboard
+    restart: unless-stopped
+    networks: [delivery-net]
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: delivery-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - DOMAIN=${DOMAIN}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [web, dashboard, api-gateway]
+    networks: [delivery-net]
+
+volumes:
+  caddy_data:
+  caddy_config:

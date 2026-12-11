@@ -149,6 +149,7 @@ services:
     env_file:
       - .env
     environment:
+      - VIETMAP_API_KEY=${VIETMAP_API_KEY:-}
       - SERVER_PORT=8083
       - SPRING_DATA_REDIS_HOST=delivery-redis
       - SPRING_DATA_REDIS_PORT=6379
@@ -286,6 +287,7 @@ services:
     environment:
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-${ANTHROPIC_API_KEY}}
+      - GEMINI_API_KEYS=${GEMINI_API_KEYS:-}
       - LLM_PROVIDER=gemini
       - LLM_MODEL=gemini-3.5-flash-lite
       - REDIS_HOST=delivery-redis

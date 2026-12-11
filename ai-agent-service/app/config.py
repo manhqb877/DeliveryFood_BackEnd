@@ -5,8 +5,10 @@ class Settings(BaseSettings):
     # LLM
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
+    # Nhiều key, phân tách bằng dấu phẩy — tự xoay vòng khi key lỗi/hết quota
+    gemini_api_keys: str = ""
     llm_provider: str = "auto"  # "auto" | "gemini" | "anthropic"
-    llm_model: str = "gemini-flash-lite-latest"
+    llm_model: str = "gemini-3.5-flash-lite"
 
     # Redis
     redis_host: str = "localhost"
@@ -20,6 +22,11 @@ class Settings(BaseSettings):
     order_service_url: str = "http://localhost:8083"
     payment_service_url: str = "http://localhost:8085"
     analytics_service_url: str = "http://localhost:8087"
+
+    # SePay VietQR (fallback khi payment-service không phản hồi) — đọc từ env SEPAY_*
+    sepay_bank_name: str = "MBBank"
+    sepay_account_number: str = "0823787751"
+    sepay_account_holder: str = "HOANG NGUYEN DUC MANH"
 
     # App
     port: int = 8088
@@ -44,6 +51,17 @@ class Settings(BaseSettings):
         if self.gemini_api_key:
             return self.gemini_api_key
         return self.anthropic_api_key
+
+    @property
+    def gemini_key_pool(self) -> list[str]:
+        keys: list[str] = []
+        for k in [self.gemini_api_key, *self.gemini_api_keys.split(",")]:
+            k = (k or "").strip()
+            if k and k not in keys:
+                keys.append(k)
+        if not keys and self.anthropic_api_key and not self.anthropic_api_key.startswith("sk-ant"):
+            keys.append(self.anthropic_api_key)
+        return keys
 
 
 settings = Settings()

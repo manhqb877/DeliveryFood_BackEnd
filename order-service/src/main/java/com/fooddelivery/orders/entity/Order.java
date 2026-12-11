@@ -77,6 +77,9 @@ public class Order {
     @Column(name = "delivery_fee", nullable = false, precision = 12, scale = 2)
     private BigDecimal deliveryFee = BigDecimal.ZERO; // Phí giao hàng
 
+    @Column(name = "distance_km", precision = 6, scale = 2)
+    private BigDecimal distanceKm; // Quãng đường giao (km) dùng để tính phí ship
+
     @Column(name = "total_amount", nullable = false, precision = 12, scale = 2)
     private BigDecimal totalAmount; // Tổng tiền thanh toán cuối cùng
 

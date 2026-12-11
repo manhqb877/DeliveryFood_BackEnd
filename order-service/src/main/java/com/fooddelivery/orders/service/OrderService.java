@@ -43,6 +43,7 @@ public class OrderService {
     private final com.fooddelivery.orders.client.CoreServiceClient coreServiceClient;
     private final com.fooddelivery.orders.kafka.OrderEventProducer orderEventProducer;
     private final CodRemittanceService codRemittanceService;
+    private final DeliveryFeeService deliveryFeeService;
 
     @Transactional
     public OrderResponse placeOrder(OrderRequest request, Long userId, Long guestSessionId) {
@@ -143,7 +144,29 @@ public class OrderService {
                 .map(CartItem::getTotalPrice)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
 
-        BigDecimal deliveryFee = new BigDecimal("15000");
+        // Phí ship theo quãng đường thật (Vietmap) — server tự tính, không tin giá client gửi lên
+        Double custLat = null, custLng = null;
+        if (request.getDeliveryAddress() != null) {
+            Object la = request.getDeliveryAddress().get("latitude");
+            Object lo = request.getDeliveryAddress().get("longitude");
+            try {
+                if (la != null && lo != null) {
+                    custLat = Double.valueOf(la.toString());
+                    custLng = Double.valueOf(lo.toString());
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        Map<String, Object> feeQuote = deliveryFeeService.quote(
+                primaryCart.getShopId(), carts.size() > 1 ? carts.get(1).getShopId() : null, custLat, custLng);
+        if (Boolean.TRUE.equals(feeQuote.get("outOfRange"))) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Địa chỉ giao cách quán " + feeQuote.get("distanceKm") + " km, vượt phạm vi giao tối đa "
+                            + feeQuote.get("maxDistanceKm") + " km. Vui lòng chọn địa chỉ gần hơn!");
+        }
+        BigDecimal deliveryFee = (BigDecimal) feeQuote.get("deliveryFee");
+        BigDecimal distanceKm = feeQuote.get("distanceKm") != null
+                ? BigDecimal.valueOf((Double) feeQuote.get("distanceKm")) : null;
 
         // Discount calculation
         BigDecimal discount = request.getDiscountAmount() != null && request.getDiscountAmount().compareTo(BigDecimal.ZERO) > 0
@@ -222,6 +245,7 @@ public class OrderService {
                 .deliveryAddress(request.getDeliveryAddress())
                 .subtotal(subtotal)
                 .deliveryFee(deliveryFee)
+                .distanceKm(distanceKm)
                 .discountAmount(discount)
                 .totalAmount(totalAmount)
                 .promotionId(promoId)
@@ -543,6 +567,8 @@ public class OrderService {
                 .deliveryAddress(order.getDeliveryAddress())
                 .subtotal(order.getSubtotal())
                 .deliveryFee(order.getDeliveryFee())
+                .distanceKm(order.getDistanceKm())
+                .escrowStatus(computeEscrowStatus(order))
                 .discountAmount(order.getDiscountAmount())
                 .totalAmount(order.getTotalAmount())
                 .promotionCode(order.getPromotionCode())
@@ -759,5 +785,21 @@ public class OrderService {
 
         List<OrderItem> items = orderItemRepository.findByOrderId(updatedOrder.getId());
         return mapToResponse(updatedOrder, items);
+    }
+
+    /**
+     * Trạng thái tiền tạm giữ (escrow) — tài khoản ngân hàng của sàn đại diện giữ tiền khách trả online:
+     *  HELD: khách đã trả online, sàn đang tạm giữ, chưa giao xong
+     *  RELEASED: đơn giao thành công → giải ngân vào ví quán & ví shipper
+     *  REFUND: đơn bị huỷ sau khi đã trả online → cần hoàn tiền cho khách
+     *  NONE: đơn COD / chưa thanh toán
+     */
+    private String computeEscrowStatus(Order order) {
+        if (order.getPaymentMethod() == null || order.getPaymentMethod().name().equals("COD")) return "NONE";
+        if (order.getPaymentStatus() == null || !order.getPaymentStatus().name().equals("PAID")) return "NONE";
+        String st = order.getOrderStatus() != null ? order.getOrderStatus().name() : "";
+        if (st.equals("DELIVERED") || st.equals("COMPLETED")) return "RELEASED";
+        if (st.equals("CANCELLED")) return "REFUND";
+        return "HELD";
     }
 }

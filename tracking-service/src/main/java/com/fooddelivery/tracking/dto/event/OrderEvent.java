@@ -34,6 +34,10 @@ public class OrderEvent {
     private Double deliveryLng;
     
     private BigDecimal totalAmount;
+    
+    private BigDecimal deliveryFee; // Phí ship (tính theo km)
+    
+    private BigDecimal distanceKm;
     private String paymentMethod;
     private String orderStatus;
     private String cancelReason;
