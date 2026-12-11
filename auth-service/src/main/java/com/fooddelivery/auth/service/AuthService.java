@@ -15,6 +15,8 @@ public interface AuthService {
 
     LoginResponse login(LoginRequest request);
 
+    LoginResponse loginWithGoogle(String idToken);
+
     LoginResponse refreshToken(RefreshTokenRequest request);
 
     void logout(String accessToken, String phone);

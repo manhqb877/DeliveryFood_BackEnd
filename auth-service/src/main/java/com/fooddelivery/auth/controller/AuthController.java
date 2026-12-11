@@ -86,6 +86,18 @@ public class AuthController {
     }
 
     /**
+     * POST /api/v1/auth/google
+     * Sign in (or sign up as CUSTOMER) with a Google ID token.
+     */
+    @PostMapping("/google")
+    public ResponseEntity<ApiResponse<LoginResponse>> loginWithGoogle(
+            @Valid @RequestBody com.fooddelivery.auth.dto.request.GoogleLoginRequest request
+    ) {
+        LoginResponse response = authService.loginWithGoogle(request.getIdToken());
+        return ResponseEntity.ok(ApiResponse.success("Login successful", response));
+    }
+
+    /**
      * POST /api/v1/auth/refresh
      * Get a new access token using a valid refresh token.
      */

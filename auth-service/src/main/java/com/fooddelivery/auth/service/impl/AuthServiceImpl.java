@@ -45,6 +45,19 @@ public class AuthServiceImpl implements AuthService {
     private final com.fooddelivery.auth.repository.ShipperProfileRepository shipperProfileRepository;
     private final com.fooddelivery.auth.repository.UserAddressRepository userAddressRepository;
 
+    @org.springframework.beans.factory.annotation.Value("${google.client-id:}")
+    private String googleClientId;
+
+    private final org.springframework.web.client.RestTemplate googleRestTemplate = createGoogleRestTemplate();
+
+    private static org.springframework.web.client.RestTemplate createGoogleRestTemplate() {
+        org.springframework.http.client.SimpleClientHttpRequestFactory f =
+                new org.springframework.http.client.SimpleClientHttpRequestFactory();
+        f.setConnectTimeout(5000);
+        f.setReadTimeout(8000);
+        return new org.springframework.web.client.RestTemplate(f);
+    }
+
     /**
      * Register a new user account.
      */
@@ -176,6 +189,109 @@ public class AuthServiceImpl implements AuthService {
                 .expiresIn(jwtProvider.getAccessTokenExpirationSeconds())
                 .user(userConverter.toResponse(user))
                 .build();
+    }
+
+    /**
+     * Sign in with a Google ID token. The token is verified with Google's tokeninfo endpoint
+     * (signature, expiry) and its audience must be our client ID. Existing accounts are matched
+     * by google_id, then by verified email (and linked); otherwise a CUSTOMER account is created.
+     */
+    @Override
+    @Transactional
+    @SuppressWarnings("unchecked")
+    public LoginResponse loginWithGoogle(String idToken) {
+        if (googleClientId == null || googleClientId.isBlank()) {
+            throw new BusinessException(ErrorCode.UNAUTHORIZED, "Google Sign-In chưa được cấu hình");
+        }
+
+        java.util.Map<String, Object> info;
+        try {
+            info = googleRestTemplate.getForObject(
+                    "https://oauth2.googleapis.com/tokeninfo?id_token={t}", java.util.Map.class, idToken);
+        } catch (org.springframework.web.client.HttpClientErrorException e) {
+            throw new BusinessException(ErrorCode.UNAUTHORIZED, "Token Google không hợp lệ hoặc đã hết hạn");
+        } catch (Exception e) {
+            log.error("Google tokeninfo call failed: {}", e.getMessage());
+            throw new BusinessException(ErrorCode.UNAUTHORIZED, "Không xác thực được với Google, vui lòng thử lại");
+        }
+        if (info == null) {
+            throw new BusinessException(ErrorCode.UNAUTHORIZED, "Token Google không hợp lệ");
+        }
+
+        String aud = String.valueOf(info.get("aud"));
+        String iss = String.valueOf(info.get("iss"));
+        String sub = info.get("sub") == null ? null : String.valueOf(info.get("sub"));
+        String email = info.get("email") == null ? null : String.valueOf(info.get("email")).trim().toLowerCase();
+        boolean emailVerified = "true".equalsIgnoreCase(String.valueOf(info.get("email_verified")));
+
+        if (!googleClientId.equals(aud)
+                || !("accounts.google.com".equals(iss) || "https://accounts.google.com".equals(iss))
+                || sub == null || sub.isBlank()) {
+            log.warn("Rejected Google token: aud/iss mismatch (iss={})", iss);
+            throw new BusinessException(ErrorCode.UNAUTHORIZED, "Token Google không hợp lệ");
+        }
+        if (email == null || !emailVerified) {
+            throw new BusinessException(ErrorCode.UNAUTHORIZED, "Email Google chưa được xác minh");
+        }
+
+        String name = info.get("name") == null ? null : String.valueOf(info.get("name"));
+        String picture = info.get("picture") == null ? null : String.valueOf(info.get("picture"));
+
+        User user = userRepository.findByGoogleId(sub).orElse(null);
+        if (user == null) {
+            user = userRepository.findByEmail(email).orElse(null);
+            if (user != null) {
+                if (user.getGoogleId() != null && !user.getGoogleId().equals(sub)) {
+                    throw new BusinessException(ErrorCode.UNAUTHORIZED,
+                            "Email này đã liên kết với một tài khoản Google khác");
+                }
+                user.setGoogleId(sub);
+                if (user.getAvatarUrl() == null && picture != null) user.setAvatarUrl(picture);
+                if (user.getFullName() == null && name != null) user.setFullName(name);
+                log.info("Linked Google account to existing userId: {}", user.getId());
+            } else {
+                user = User.builder()
+                        .phone(generateSocialPhone(sub))
+                        .email(email)
+                        .fullName(name != null ? name : email)
+                        .avatarUrl(picture)
+                        .googleId(sub)
+                        .role(com.fooddelivery.auth.enums.UserRole.CUSTOMER)
+                        .status(UserStatus.ACTIVE)
+                        .build();
+                log.info("Creating CUSTOMER account from Google sign-in");
+            }
+        }
+
+        validateAccountStatus(user);
+        resetFailedLoginCount(user);
+        user.setLastLoginAt(OffsetDateTime.now());
+        user = userRepository.save(user);
+
+        String accessToken = jwtProvider.generateAccessToken(user);
+        String refreshToken = jwtProvider.generateRefreshToken(user);
+        storeRefreshTokenInRedis(user.getPhone(), refreshToken);
+
+        log.info("Google login successful for userId: {}", user.getId());
+
+        return LoginResponse.builder()
+                .accessToken(accessToken)
+                .refreshToken(refreshToken)
+                .tokenType("Bearer")
+                .expiresIn(jwtProvider.getAccessTokenExpirationSeconds())
+                .user(userConverter.toResponse(user))
+                .build();
+    }
+
+    /** users.phone is NOT NULL/UNIQUE and is the JWT subject: social accounts get a unique placeholder. */
+    private String generateSocialPhone(String googleSub) {
+        String digits = googleSub.replaceAll("\\D", "");
+        String candidate = "gg" + (digits.length() > 13 ? digits.substring(digits.length() - 13) : digits);
+        java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+        while (candidate.length() < 4 || userRepository.existsByPhone(candidate)) {
+            candidate = "gg" + (1_000_000_000_000L + rnd.nextLong(9_000_000_000_000L));
+        }
+        return candidate;
     }
 
     /**
