@@ -152,6 +152,12 @@ spring:
           predicates:
             - Path=/ws-chat/**
 
+        # 6c. WebSocket theo dõi vị trí Shipper (Tracking Service, SockJS/STOMP /ws) — để web chỉ cần 1 URL gateway
+        - id: tracking-service-websocket
+          uri: lb://tracking-service
+          predicates:
+            - Path=/ws/**
+
         # 7. Analytics Service (port 8087) - Rate limit chống DoS truy vấn báo cáo nặng (50 req/s, burst 100)
         - id: analytics-service
           uri: lb://analytics-service

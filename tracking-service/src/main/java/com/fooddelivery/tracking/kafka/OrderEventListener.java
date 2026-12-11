@@ -202,7 +202,12 @@ public class OrderEventListener {
                 .deliveryLat(deliveryLat)
                 .deliveryLng(deliveryLng)
                 .deliveryAddress(deliveryAddress)
-                .codAmount(event.getTotalAmount() != null ? event.getTotalAmount() : BigDecimal.ZERO)
+                // Chỉ đơn COD shipper mới phải thu hộ tiền mặt; đơn ONLINE khách đã trả cho sàn
+                .codAmount("COD".equalsIgnoreCase(event.getPaymentMethod()) && event.getTotalAmount() != null
+                        ? event.getTotalAmount() : BigDecimal.ZERO)
+                .paymentMethod(event.getPaymentMethod())
+                .shippingFee(event.getDeliveryFee() != null ? event.getDeliveryFee() : new BigDecimal("15000"))
+                .distanceKm(event.getDistanceKm())
                 .confirmMethod(ConfirmMethod.OTP)
                 .readyForShipper(Boolean.TRUE.equals(event.getAllConfirmed()))
                 .shop1Confirmed(Boolean.TRUE.equals(event.getShop1Confirmed()))

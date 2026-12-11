@@ -55,6 +55,12 @@ public class DeliveryResponse {
     private Short currentEtaMinutes;
 
     // Thanh toán
+    private String paymentMethod;
+    private BigDecimal shippingFee;
+    private BigDecimal distanceKm;
+    private BigDecimal shipperAppFeeRate;
+    private BigDecimal shipperAppFee;
+    private BigDecimal shipperEarning;
     private BigDecimal codAmount;
     private Boolean codCollected;
 

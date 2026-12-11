@@ -64,6 +64,14 @@ public class DeliveryController {
     }
 
     /**
+     * Admin: tổng hợp phí ship, phí dùng app, thu nhập của tất cả shipper.
+     */
+    @GetMapping("/admin/shipper-fee-summary")
+    public ResponseEntity<List<WalletResponse>> getShipperFeeSummary() {
+        return ResponseEntity.ok(deliveryService.getShipperFeeSummary());
+    }
+
+    /**
      * Lấy thông tin ví COD của Shipper.
      */
     @GetMapping("/shippers/{shipperId}/wallet")

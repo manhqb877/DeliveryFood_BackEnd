@@ -47,7 +47,7 @@ class CartSnapshot(BaseModel):
             )
         if self.promo_code:
             lines.append(f"Mã KM: {self.promo_code} (-{self.discount_amount:,.0f}đ)")
-        lines.append(f"**Tổng: {self.total:,.0f}đ**")
+        lines.append(f"Tạm tính (chưa gồm phí ship): {self.total:,.0f}đ")
         return "\n".join(lines)
 
 
@@ -71,6 +71,8 @@ class SessionState(BaseModel):
     last_order_info: Optional[Dict[str, Any]] = None
     last_payment_qr: Optional[Dict[str, Any]] = None
     cart_updated: bool = False
+    # Địa chỉ đã lưu của user (kèm toạ độ) — dùng để tính phí ship theo km thật
+    saved_addresses: List[Dict[str, Any]] = Field(default_factory=list)
 
     def rotate_idempotency_key(self) -> None:
         """Sinh key mới — gọi khi giỏ hàng thay đổi sau khi đã confirm."""

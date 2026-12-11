@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -65,19 +66,85 @@ public class DeliveryService {
         List<Delivery> delivered = deliveryRepository.findHistoryDeliveriesByShipper(shipperId).stream()
                 .filter(d -> d.getStatus() == DeliveryStatus.DELIVERED)
                 .collect(Collectors.toList());
-        
-        java.math.BigDecimal totalCod = java.math.BigDecimal.ZERO;
+
+        BigDecimal currentRate = fetchShipperAppFeeRate(shipperId);
+        BigDecimal totalCod = BigDecimal.ZERO, totalFee = BigDecimal.ZERO, totalAppFee = BigDecimal.ZERO,
+                totalEarn = BigDecimal.ZERO, onlineEarn = BigDecimal.ZERO, codAppFee = BigDecimal.ZERO;
         for (Delivery d : delivered) {
-            if (d.getCodAmount() != null) {
-                totalCod = totalCod.add(d.getCodAmount());
-            }
+            if (d.getShipperEarning() == null) applyShipperAppFee(d, currentRate); // đơn cũ trước khi có phí dùng app
+            boolean isCod = isCod(d);
+            if (isCod && d.getCodAmount() != null) totalCod = totalCod.add(d.getCodAmount());
+            totalFee = totalFee.add(d.getShippingFee());
+            totalAppFee = totalAppFee.add(d.getShipperAppFee());
+            totalEarn = totalEarn.add(d.getShipperEarning());
+            if (isCod) codAppFee = codAppFee.add(d.getShipperAppFee());
+            else onlineEarn = onlineEarn.add(d.getShipperEarning());
         }
-        
+
         return WalletResponse.builder()
                 .shipperId(shipperId)
                 .totalCodCollected(totalCod)
                 .totalCompletedDeliveries(delivered.size())
+                .totalShippingFee(totalFee)
+                .totalAppFee(totalAppFee)
+                .totalEarnings(totalEarn)
+                .onlineEarnings(onlineEarn)
+                .codAppFeeOwed(codAppFee)
+                .walletBalance(onlineEarn.subtract(codAppFee))
+                .currentAppFeeRate(currentRate)
                 .build();
+    }
+
+    /** Admin: tổng hợp phí ship / phí dùng app / thu nhập theo từng shipper (dùng chung công thức ví shipper). */
+    public List<WalletResponse> getShipperFeeSummary() {
+        return deliveryRepository.findAll().stream()
+                .filter(d -> d.getShipperId() != null && d.getStatus() == DeliveryStatus.DELIVERED)
+                .map(Delivery::getShipperId)
+                .distinct()
+                .map(this::getWalletInfo)
+                .sorted(java.util.Comparator.comparing(WalletResponse::getTotalShippingFee,
+                        java.util.Comparator.nullsLast(java.util.Comparator.reverseOrder())))
+                .collect(Collectors.toList());
+    }
+
+    // ─────────────── Phí ship & phí dùng app Shipper ───────────────
+
+    private static final BigDecimal LEGACY_SHIPPING_FEE = new BigDecimal("15000"); // phí cố định của các đơn cũ
+
+    private static boolean isCod(Delivery d) {
+        if (d.getPaymentMethod() != null) return "COD".equalsIgnoreCase(d.getPaymentMethod());
+        return d.getCodAmount() != null && d.getCodAmount().signum() > 0;
+    }
+
+    private static BigDecimal effectiveShippingFee(Delivery d) {
+        return d.getShippingFee() != null ? d.getShippingFee() : LEGACY_SHIPPING_FEE;
+    }
+
+    /** Chốt phí dùng app & thu nhập của shipper cho 1 đơn theo % hiện hành. */
+    private static void applyShipperAppFee(Delivery d, BigDecimal ratePercent) {
+        BigDecimal fee = effectiveShippingFee(d);
+        BigDecimal rate = ratePercent != null ? ratePercent : BigDecimal.TEN;
+        BigDecimal appFee = fee.multiply(rate).divide(new BigDecimal("100"), 0, java.math.RoundingMode.HALF_UP);
+        d.setShippingFee(fee);
+        d.setShipperAppFeeRate(rate);
+        d.setShipperAppFee(appFee);
+        d.setShipperEarning(fee.subtract(appFee));
+    }
+
+    /** % phí dùng app của shipper (riêng hoặc mặc định) từ order-service; lỗi → 10%. */
+    @SuppressWarnings("unchecked")
+    private BigDecimal fetchShipperAppFeeRate(Long shipperId) {
+        try {
+            org.springframework.http.client.SimpleClientHttpRequestFactory f = new org.springframework.http.client.SimpleClientHttpRequestFactory();
+            f.setConnectTimeout(2000);
+            f.setReadTimeout(3000);
+            java.util.Map<String, Object> res = new org.springframework.web.client.RestTemplate(f).getForObject(
+                    "http://order-service:8083/orders/delivery-fee/shipper-rate/" + shipperId, java.util.Map.class);
+            if (res != null && res.get("rate") != null) return new BigDecimal(res.get("rate").toString());
+        } catch (Exception e) {
+            log.warn("[DeliveryService] Không lấy được % phí dùng app của shipper {}: {}", shipperId, e.getMessage());
+        }
+        return BigDecimal.TEN;
     }
 
     /**
@@ -118,6 +185,7 @@ public class DeliveryService {
         delivery.setShipperId(shipperId);
         delivery.setStatus(DeliveryStatus.ASSIGNED);
         delivery.setAssignedAt(OffsetDateTime.now());
+        applyShipperAppFee(delivery, fetchShipperAppFeeRate(shipperId));
 
         Delivery saved = deliveryRepository.save(delivery);
         log.info("[DeliveryService] Shipper {} accepted delivery {}", shipperId, deliveryId);
@@ -393,6 +461,12 @@ public class DeliveryService {
                 .estimatedDistanceM(d.getEstimatedDistanceM())
                 .estimatedDurationS(d.getEstimatedDurationS())
                 .currentEtaMinutes(d.getCurrentEtaMinutes())
+                .paymentMethod(d.getPaymentMethod())
+                .shippingFee(effectiveShippingFee(d))
+                .distanceKm(d.getDistanceKm())
+                .shipperAppFeeRate(d.getShipperAppFeeRate())
+                .shipperAppFee(d.getShipperAppFee())
+                .shipperEarning(d.getShipperEarning())
                 .codAmount(d.getCodAmount())
                 .codCollected(d.getCodCollected())
                 .status(d.getStatus() != null ? d.getStatus().name() : null)

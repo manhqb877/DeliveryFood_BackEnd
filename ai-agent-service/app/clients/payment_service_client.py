@@ -58,14 +58,17 @@ class PaymentServiceClient:
                 pass
 
         # Fallback offline URL VietQR MBBank nếu payment-service không phản hồi
-        fallback_qr = f"https://qr.sepay.vn/img?bank=MBBank&acc=025452790502&template=compact&amount={int(amount)}&des={order_code}"
+        fallback_qr = (
+            f"https://qr.sepay.vn/img?bank={settings.sepay_bank_name}&acc={settings.sepay_account_number}"
+            f"&template=compact&amount={int(amount)}&des={order_code}"
+        )
         return {
             "orderId": order_id,
             "orderCode": order_code,
             "amount": amount,
-            "bankName": "MBBank",
-            "accountNumber": "025452790502",
-            "accountHolder": "NGUYEN THAI AN",
+            "bankName": settings.sepay_bank_name,
+            "accountNumber": settings.sepay_account_number,
+            "accountHolder": settings.sepay_account_holder,
             "paymentDescription": order_code,
             "qrUrl": fallback_qr,
             "paymentStatus": "PENDING",
@@ -104,9 +107,9 @@ class PaymentServiceClient:
                 "payment_qr": qr_data,
                 "instruction": (
                     f"⚡ **Mã thanh toán SePay VietQR đã được tạo:**\n"
-                    f"- Ngân hàng: {qr_data.get('bankName', 'MBBank')}\n"
-                    f"- Số tài khoản: `{qr_data.get('accountNumber', '025452790502')}`\n"
-                    f"- Chủ tài khoản: **{qr_data.get('accountHolder', 'NGUYEN THAI AN')}**\n"
+                    f"- Ngân hàng: {qr_data.get('bankName', settings.sepay_bank_name)}\n"
+                    f"- Số tài khoản: `{qr_data.get('accountNumber', settings.sepay_account_number)}`\n"
+                    f"- Chủ tài khoản: **{qr_data.get('accountHolder', settings.sepay_account_holder)}**\n"
                     f"- Số tiền: **{int(amount):,}đ**\n"
                     f"- Nội dung: `{qr_data.get('paymentDescription', code)}`\n\n"
                     f"Quét mã QR hiển thị bên dưới hoặc chuyển khoản đúng nội dung trên."

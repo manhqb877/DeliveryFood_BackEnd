@@ -32,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -64,12 +65,36 @@ public class PaymentServiceImpl implements PaymentService {
     private final Map<Long, String> orderCodeCache = new ConcurrentHashMap<>();
     // Rate limit polling SePay cho cùng 1 order (tối thiểu 3s giữa các lần gọi SePay)
     private final Map<Long, Long> lastCheckTimeMap = new ConcurrentHashMap<>();
+    private final java.util.Set<Long> sepayInFlight = ConcurrentHashMap.newKeySet();
+    // Danh sách giao dịch SePay dùng chung trong 3s cho mọi đơn (giảm số lần gọi API, tránh rate-limit)
+    private volatile List<Map<String, Object>> sepayTxCache = null;
+    private volatile long sepayTxCacheAt = 0L;
 
     @Override
     @Transactional
     public PaymentQrResponse generateSepayQr(PaymentQrRequest request) {
         log.info("Generating SePay VietQR for orderId: {}, orderCode: {}, amount: {}",
                 request.getOrderId(), request.getOrderCode(), request.getAmount());
+
+        // Số tiền & mã đơn lấy từ order-service (nguồn chuẩn), KHÔNG tin giá trị client gửi lên
+        // → tránh sửa amount=1000 rồi chuyển 1000đ vẫn được xác nhận thanh toán.
+        try {
+            Map<String, Object> order = restTemplate.getForObject(orderServiceUrl + "/orders/" + request.getOrderId(), Map.class);
+            if (order != null && order.get("data") instanceof Map) order = (Map<String, Object>) order.get("data");
+            if (order != null && order.get("totalAmount") != null) {
+                BigDecimal realTotal = new BigDecimal(order.get("totalAmount").toString());
+                if (request.getAmount() == null || realTotal.compareTo(request.getAmount()) != 0) {
+                    log.warn("QR amount from client {} != order total {} for order {} → dùng tổng của đơn",
+                            request.getAmount(), realTotal, request.getOrderId());
+                }
+                request.setAmount(realTotal);
+            }
+            if (order != null && order.get("orderCode") != null) {
+                request.setOrderCode(order.get("orderCode").toString());
+            }
+        } catch (Exception e) {
+            log.warn("Không lấy được đơn {} từ order-service, dùng dữ liệu request: {}", request.getOrderId(), e.getMessage());
+        }
 
         if (request.getOrderCode() != null) {
             orderCodeCache.put(request.getOrderId(), request.getOrderCode());
@@ -164,6 +189,13 @@ public class PaymentServiceImpl implements PaymentService {
                 ? new BigDecimal(orderData.get("totalAmount").toString()) 
                 : BigDecimal.ZERO;
 
+        // Số tiền chuyển phải >= tổng đơn, tránh chuyển thiếu vẫn được xác nhận
+        BigDecimal paid = webhookRequest.getTransferAmount() != null ? webhookRequest.getTransferAmount() : BigDecimal.ZERO;
+        if (totalAmount.compareTo(BigDecimal.ZERO) > 0 && paid.compareTo(totalAmount) < 0) {
+            log.warn("SePay webhook amount {} < order {} total {} → not marking PAID", paid, orderCode, totalAmount);
+            return false;
+        }
+
         // 2. Cập nhật hoặc lưu Transaction
         String gatewayTxId = webhookRequest.getId() != null ? String.valueOf(webhookRequest.getId()) : webhookRequest.getReferenceCode();
         Transaction transaction = transactionRepository.findByOrderId(orderId)
@@ -232,9 +264,21 @@ public class PaymentServiceImpl implements PaymentService {
             long now = System.currentTimeMillis();
             Long lastCheck = lastCheckTimeMap.get(orderId);
             // Giới hạn tần suất gọi SePay tối thiểu 3 giây/lần cho mỗi đơn
-            if (lastCheck == null || (now - lastCheck) >= 3000) {
+            if ((lastCheck == null || (now - lastCheck) >= 3000) && sepayInFlight.add(orderId)) {
                 lastCheckTimeMap.put(orderId, now);
-                checkAndUpdatePaymentFromSepay(transaction);
+                // Kiểm tra SePay ở nền → API trạng thái trả về ngay (không chờ SePay);
+                // client poll 3s/lần sẽ thấy SUCCESS ở lần gọi kế tiếp.
+                final Long txId = transaction.getId();
+                CompletableFuture.runAsync(() -> {
+                    try {
+                        // nạp bản ghi riêng cho luồng nền, không đụng object đang trả về cho client
+                        transactionRepository.findById(txId)
+                                .filter(t -> t.getStatus() == TransactionStatus.PENDING)
+                                .ifPresent(this::checkAndUpdatePaymentFromSepay);
+                    } finally {
+                        sepayInFlight.remove(orderId);
+                    }
+                });
             }
         }
 
@@ -249,19 +293,7 @@ public class PaymentServiceImpl implements PaymentService {
                 return;
             }
 
-            String sepayUrl = "https://my.sepay.vn/userapi/transactions/list?account_number=" + accountNumber + "&limit=20";
-            HttpHeaders headers = new HttpHeaders();
-            headers.set("Authorization", "Bearer " + sepayApiToken.trim());
-            headers.set("Content-Type", "application/json");
-            HttpEntity<String> entity = new HttpEntity<>(headers);
-
-            ResponseEntity<Map> response = restTemplate.exchange(sepayUrl, HttpMethod.GET, entity, Map.class);
-            if (!response.getStatusCode().is2xxSuccessful() || response.getBody() == null) {
-                log.warn("SePay API returned non-200 or empty response");
-                return;
-            }
-
-            List<Map<String, Object>> transactions = (List<Map<String, Object>>) response.getBody().get("transactions");
+            List<Map<String, Object>> transactions = fetchSepayTransactions();
             if (transactions == null || transactions.isEmpty()) {
                 return;
             }
@@ -274,12 +306,23 @@ public class PaymentServiceImpl implements PaymentService {
                 String normalizedContent = content.replaceAll("[^a-zA-Z0-9]", "").toUpperCase();
 
                 // Kiểm tra nội dung chuyển khoản có chứa mã đơn hàng hoặc orderId
-                boolean isMatched = normalizedContent.contains(normalizedOrderCode) 
-                        || content.toUpperCase().contains(orderCode.toUpperCase())
-                        || normalizedContent.contains("ORD" + transaction.getOrderId())
-                        || normalizedContent.contains("DH" + transaction.getOrderId());
+                // CHỈ khớp theo MÃ ĐƠN ĐẦY ĐỦ (vd ORD17969773421BB1).
+                // Không khớp theo "ORD"+orderId nữa: "ORD179" là tiền tố của mọi mã "ORD-179xxxx..."
+                // → từng khớp nhầm giao dịch của đơn khác (lỗi đơn 179 báo đã thanh toán).
+                boolean isMatched = normalizedOrderCode.length() >= 10
+                        && normalizedContent.contains(normalizedOrderCode);
 
                 if (isMatched) {
+                    String candidateId = txMap.get("id") != null ? txMap.get("id").toString()
+                            : String.valueOf(txMap.get("reference_number"));
+                    boolean usedByOther = transactionRepository.findAllByGatewayTransactionId(candidateId).stream()
+                            .anyMatch(t -> t.getStatus() == TransactionStatus.SUCCESS
+                                    && !t.getOrderId().equals(transaction.getOrderId()));
+                    if (usedByOther) {
+                        log.warn("SePay tx {} already used by another order, skip for order {}",
+                                candidateId, transaction.getOrderId());
+                        continue;
+                    }
                     BigDecimal amountIn = BigDecimal.ZERO;
                     if (txMap.get("amount_in") != null) {
                         try {
@@ -301,7 +344,16 @@ public class PaymentServiceImpl implements PaymentService {
                         transaction.setGatewayTransactionId(gatewayTxId);
                         transaction.setGatewayResponse(txMap);
                         transaction.setUpdatedAt(OffsetDateTime.now());
-                        transactionRepository.save(transaction);
+                        try {
+                            transactionRepository.save(transaction);
+                        } catch (Exception saveEx) {
+                            // Lưu thất bại → KHÔNG được báo thành công cho client
+                            log.error("Cannot persist SePay match for order {}: {}", transaction.getOrderId(), saveEx.getMessage());
+                            transaction.setStatus(TransactionStatus.PENDING);
+                            transaction.setGatewayTransactionId(null);
+                            transaction.setGatewayResponse(null);
+                            return;
+                        }
 
                         // Cập nhật trạng thái đơn hàng sang PAID trong order-service
                         try {
@@ -332,6 +384,32 @@ public class PaymentServiceImpl implements PaymentService {
             }
         } catch (Exception e) {
             log.error("Error polling SePay transactions for order {}: {}", transaction.getOrderId(), e.getMessage());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> fetchSepayTransactions() {
+        long now = System.currentTimeMillis();
+        List<Map<String, Object>> cached = sepayTxCache;
+        if (cached != null && now - sepayTxCacheAt < 3000) {
+            return cached;
+        }
+        synchronized (this) {
+            if (sepayTxCache != null && System.currentTimeMillis() - sepayTxCacheAt < 3000) {
+                return sepayTxCache;
+            }
+            String sepayUrl = "https://my.sepay.vn/userapi/transactions/list?account_number=" + accountNumber + "&limit=20";
+            HttpHeaders headers = new HttpHeaders();
+            headers.set("Authorization", "Bearer " + sepayApiToken.trim());
+            headers.set("Content-Type", "application/json");
+            ResponseEntity<Map> response = restTemplate.exchange(sepayUrl, HttpMethod.GET, new HttpEntity<>(headers), Map.class);
+            if (!response.getStatusCode().is2xxSuccessful() || response.getBody() == null) {
+                log.warn("SePay API returned non-200 or empty response");
+                return null;
+            }
+            sepayTxCache = (List<Map<String, Object>>) response.getBody().get("transactions");
+            sepayTxCacheAt = System.currentTimeMillis();
+            return sepayTxCache;
         }
     }
 

@@ -19,6 +19,11 @@ public class ModelMapperConfig {
 
     @Bean
     public org.springframework.web.client.RestTemplate restTemplate() {
-        return new org.springframework.web.client.RestTemplate();
+        // Có timeout: trước đây gọi SePay bị treo ~60s làm API trạng thái thanh toán chậm theo
+        org.springframework.http.client.SimpleClientHttpRequestFactory f =
+                new org.springframework.http.client.SimpleClientHttpRequestFactory();
+        f.setConnectTimeout(3000);
+        f.setReadTimeout(8000);
+        return new org.springframework.web.client.RestTemplate(f);
     }
 }
