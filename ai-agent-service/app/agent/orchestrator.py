@@ -394,8 +394,9 @@ async def _run_openai_turn(user_message: str, state: SessionState, system_prompt
 
     model = settings.openai_model
     body_extra: dict = {}
-    if model.startswith(("gpt-5", "o")):
-        body_extra["reasoning_effort"] = "low"  # nhanh + rẻ, đủ cho gọi tool
+    if model.startswith(("gpt-5", "gpt-6")):
+        # Chat Completions chỉ cho gọi tool khi reasoning_effort="none" (nhanh + rẻ nhất)
+        body_extra["reasoning_effort"] = "none"
 
     loop = asyncio.get_event_loop()
     deadline = loop.time() + 30
