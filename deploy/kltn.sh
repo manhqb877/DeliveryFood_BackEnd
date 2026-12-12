@@ -5,7 +5,7 @@
 #   ./kltn.sh status  xem trạng thái
 export AWS_DEFAULT_REGION=ap-southeast-2
 IID=i-030d6a1dfd4536a07
-D=3-105-125-29.sslip.io
+D=deliveryfoodmanh.io.vn
 case "${1:-status}" in
   on)  aws ec2 start-instances --instance-ids $IID >/dev/null && echo "Đang bật..." \
        && aws ec2 wait instance-running --instance-ids $IID && echo "ĐÃ BẬT. Đợi ~3-5 phút cho các service khởi động:" \
