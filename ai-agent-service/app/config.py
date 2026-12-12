@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     gemini_api_keys: str = ""
     llm_provider: str = "auto"  # "auto" | "gemini" | "anthropic"
     llm_model: str = "gemini-3.5-flash-lite"
+    # OpenAI chạy chính (nếu có key), lỗi/hết tiền → tự rơi về Gemini
+    openai_api_key: str = ""
+    openai_model: str = "gpt-5.4-mini"
 
     # Redis
     redis_host: str = "localhost"

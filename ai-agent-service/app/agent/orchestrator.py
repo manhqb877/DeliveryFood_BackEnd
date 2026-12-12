@@ -7,9 +7,13 @@ Hỗ trợ cả 2 Provider:
 
 import functools
 import asyncio
+import inspect
 import json
 import logging
+import typing
 from typing import Any, Dict, List, Optional
+
+import httpx
 
 import anthropic
 from google import genai
@@ -343,6 +347,106 @@ async def _run_gemini_turn(user_message: str, state: SessionState, system_prompt
     return f"⚠️ Hệ thống AI hiện đang bận hoặc quá tải quota ({str(last_err)[:120]}). Vui lòng thử lại sau giây lát."
 
 
+# ─────────────────────────── OpenAI (chạy chính) ───────────────────────────
+_PY_TO_JSON = {str: "string", int: "integer", float: "number", bool: "boolean"}
+
+
+def _openai_tool_schema(fn) -> dict:
+    """Sinh JSON schema function-calling cho OpenAI từ chữ ký hàm tool (dùng chung với Gemini)."""
+    hints = typing.get_type_hints(fn)
+    props, required = {}, []
+    for name, p in inspect.signature(fn).parameters.items():
+        t = hints.get(name, str)
+        args = [a for a in typing.get_args(t) if a is not type(None)]
+        if args:
+            t = args[0]
+        props[name] = {"type": _PY_TO_JSON.get(t, "string")}
+        if p.default is inspect.Parameter.empty:
+            required.append(name)
+    return {
+        "type": "function",
+        "function": {
+            "name": fn.__name__,
+            "description": (fn.__doc__ or "").strip(),
+            "parameters": {"type": "object", "properties": props, "required": required},
+        },
+    }
+
+
+class _OpenAIError(Exception):
+    pass
+
+
+async def _run_openai_turn(user_message: str, state: SessionState, system_prompt: str,
+                           effects: list) -> str:
+    """Hội thoại qua OpenAI Chat Completions + vòng lặp tool. Ném _OpenAIError nếu lỗi để rơi về Gemini."""
+    tools = _track_side_effects(_make_gemini_tools(state), effects)
+    by_name = {f.__name__: f for f in tools}
+    schemas = [_openai_tool_schema(f) for f in tools]
+
+    messages: list = [{"role": "system", "content": system_prompt}]
+    recent = state.conversation_history[-5:-1] if len(state.conversation_history) > 5 else state.conversation_history[:-1]
+    for turn in recent:
+        if isinstance(turn.content, str) and turn.content.strip():
+            messages.append({"role": "user" if turn.role == "user" else "assistant",
+                             "content": turn.content[:1000]})
+    messages.append({"role": "user", "content": user_message})
+
+    model = settings.openai_model
+    body_extra: dict = {}
+    if model.startswith(("gpt-5", "o")):
+        body_extra["reasoning_effort"] = "low"  # nhanh + rẻ, đủ cho gọi tool
+
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + 30
+    usage_in = usage_out = 0
+    async with httpx.AsyncClient(timeout=25) as client:
+        for _ in range(MAX_ITERATIONS):
+            remaining = deadline - loop.time()
+            if remaining < 3:
+                raise _OpenAIError("timeout")
+            try:
+                r = await client.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {settings.openai_api_key}"},
+                    json={"model": model, "messages": messages, "tools": schemas,
+                          "max_completion_tokens": 4096, **body_extra},
+                    timeout=min(25, remaining),
+                )
+            except httpx.HTTPError as e:
+                raise _OpenAIError(f"network: {e.__class__.__name__}")
+            if r.status_code != 200:
+                raise _OpenAIError(f"{r.status_code}: {r.text[:200]}")
+            data = r.json()
+            u = data.get("usage") or {}
+            usage_in += u.get("prompt_tokens", 0)
+            usage_out += u.get("completion_tokens", 0)
+            msg = data["choices"][0]["message"]
+            calls = msg.get("tool_calls") or []
+            if not calls:
+                text = (msg.get("content") or "").strip()
+                if not text and effects:
+                    text = "✅ Mình đã thực hiện xong yêu cầu. Bạn xem giỏ hàng/đơn hàng để kiểm tra nhé."
+                logger.info(f"[Orchestrator OpenAI] OK model={model} tokens in={usage_in} out={usage_out}")
+                return text
+            messages.append({"role": "assistant", "content": msg.get("content"), "tool_calls": calls})
+            for c in calls:
+                fn = by_name.get(c["function"]["name"])
+                try:
+                    args = json.loads(c["function"].get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                if fn is None:
+                    out = f"[LỖI]: tool '{c['function']['name']}' không tồn tại"
+                else:
+                    try:
+                        out = await fn(**args)
+                    except TypeError as e:
+                        out = f"[LỖI]: tham số không hợp lệ ({e})"
+                messages.append({"role": "tool", "tool_call_id": c["id"], "content": out})
+    raise _OpenAIError("quá số vòng tool")
+
+
 async def _run_anthropic_turn(user_message: str, state: SessionState, system_prompt: str) -> str:
     """Xử lý hội thoại qua Anthropic Claude API."""
     messages = [
@@ -473,7 +577,23 @@ async def run_agent_turn(
     provider = settings.effective_provider
     logger.info(f"[Orchestrator] Sử dụng LLM Provider: {provider}")
 
-    if provider == "gemini":
+    final_text = None
+    if settings.openai_api_key:
+        effects: list = []
+        try:
+            final_text = await _run_openai_turn(user_message, state, system_prompt, effects)
+            state.conversation_history.append(AgentTurn(role="assistant", content=final_text))
+        except Exception as e:
+            logger.warning(f"[Orchestrator OpenAI] lỗi → chuyển Gemini: {str(e)[:200]}")
+            if effects:
+                # Đã thêm món/tạo đơn rồi → không chạy lại bằng Gemini (tránh làm 2 lần)
+                final_text = ("⚠️ Mình đã thực hiện thao tác (" + ", ".join(dict.fromkeys(effects)) +
+                              ") nhưng AI gặp lỗi khi trả lời. Bạn kiểm tra lại giỏ hàng/đơn hàng giúp mình nhé.")
+                state.conversation_history.append(AgentTurn(role="assistant", content=final_text))
+
+    if final_text is not None:
+        pass
+    elif provider == "gemini":
         final_text = await _run_gemini_turn(user_message, state, system_prompt)
     else:
         final_text = await _run_anthropic_turn(user_message, state, system_prompt)
