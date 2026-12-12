@@ -46,6 +46,7 @@ services:
       - "443:443"
     environment:
       - DOMAIN=${DOMAIN}
+      - ALT_DOMAIN=${ALT_DOMAIN:-deliveryfoodmanh.io.vn}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

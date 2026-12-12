@@ -34,8 +34,28 @@ public class PaymentController {
                 .build());
     }
 
+    @org.springframework.beans.factory.annotation.Value("${payment.sepay.webhook-api-key:}")
+    private String sepayWebhookApiKey;
+
+    /** SePay "API Key" auth sends header: Authorization: Apikey <key>. Fails closed when no key is configured. */
+    private boolean isValidSepayWebhookAuth(String authHeader) {
+        if (sepayWebhookApiKey == null || sepayWebhookApiKey.isBlank() || authHeader == null) return false;
+        String h = authHeader.trim();
+        String provided = h.regionMatches(true, 0, "Apikey ", 0, 7) ? h.substring(7).trim() : h;
+        return java.security.MessageDigest.isEqual(
+                provided.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                sepayWebhookApiKey.trim().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     @PostMapping("/sepay/webhook")
-    public ResponseEntity<Map<String, Object>> handleSepayWebhook(@RequestBody SepayWebhookRequest webhookRequest) {
+    public ResponseEntity<Map<String, Object>> handleSepayWebhook(
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestBody SepayWebhookRequest webhookRequest) {
+        if (!isValidSepayWebhookAuth(authHeader)) {
+            log.warn("Rejected SePay webhook: missing/invalid API key");
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("success", false, "message", "Unauthorized"));
+        }
         log.info("Received webhook call from SePay: {}", webhookRequest);
         boolean success = paymentService.handleSepayWebhook(webhookRequest);
         return ResponseEntity.ok(Map.of(

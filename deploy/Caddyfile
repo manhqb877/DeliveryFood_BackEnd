@@ -1,15 +1,17 @@
-# DOMAIN = <ip-dạng-gạch>.sslip.io  (vd 3-104-1-2.sslip.io) — Let's Encrypt cấp HTTPS tự động
-{$DOMAIN} {
+# DOMAIN     = <ip-dạng-gạch>.sslip.io (vd 3-104-1-2.sslip.io) — luôn chạy được, không cần DNS
+# ALT_DOMAIN = tên miền riêng (vd deliveryfoodmanh.io.vn) — trỏ A record @, www, api, admin về IP server
+# Let's Encrypt cấp HTTPS tự động cho cả hai.
+{$DOMAIN}, {$ALT_DOMAIN:deliveryfoodmanh.io.vn}, www.{$ALT_DOMAIN:deliveryfoodmanh.io.vn} {
 	encode zstd gzip
 	reverse_proxy delivery-web:3001
 }
 
-api.{$DOMAIN} {
+api.{$DOMAIN}, api.{$ALT_DOMAIN:deliveryfoodmanh.io.vn} {
 	encode zstd gzip
 	reverse_proxy delivery-api-gateway:8080
 }
 
-admin.{$DOMAIN} {
+admin.{$DOMAIN}, admin.{$ALT_DOMAIN:deliveryfoodmanh.io.vn} {
 	encode zstd gzip
 	reverse_proxy delivery-dashboard:80
 }

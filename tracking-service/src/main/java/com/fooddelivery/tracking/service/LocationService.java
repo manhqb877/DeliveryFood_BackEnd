@@ -35,6 +35,14 @@ public class LocationService {
     private static final String REDIS_LOCATION_KEY = "shipper:location:%d";
     private static final long REDIS_TTL_SECONDS = 300; // 5 phút timeout nếu shipper mất kết nối
 
+    /** Hàng đợi có giới hạn: Mongo chết thì bỏ snapshot cũ chứ không làm đầy bộ nhớ. */
+    private static final java.util.concurrent.ThreadPoolExecutor SNAPSHOT_EXECUTOR =
+            new java.util.concurrent.ThreadPoolExecutor(
+                    1, 2, 60, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(500),
+                    r -> { Thread t = new Thread(r, "mongo-snapshot"); t.setDaemon(true); return t; },
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+
     private final LiveLocationRepository liveLocationRepository;
     private final LocationSnapshotRepository locationSnapshotRepository;
     private final StringRedisTemplate redisTemplate;
@@ -60,7 +68,13 @@ public class LocationService {
         upsertLiveLocation(shipperId, req, now);
 
         // 4. Ghi snapshot vào MongoDB (bất đồng bộ - không blocking hot path)
-        saveSnapshotAsync(shipperId, req, now);
+        // @Async không có tác dụng khi gọi nội bộ trong cùng class (Spring proxy) → trước đây chạy ĐỒNG BỘ,
+        // MongoDB chậm/mất DNS là kẹt request tới 30s (app shipper báo lỗi oan). Đẩy sang thread pool riêng.
+        try {
+            SNAPSHOT_EXECUTOR.execute(() -> saveSnapshotAsync(shipperId, req, now));
+        } catch (Exception e) {
+            log.debug("[LocationService] Snapshot queue full, dropped snapshot for shipper {}", shipperId);
+        }
 
         return LocationUpdateResponse.builder()
                 .shipperId(shipperId)
