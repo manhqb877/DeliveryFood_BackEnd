@@ -28,6 +28,26 @@ public class CodRemittanceService {
     private final RestTemplate restTemplate;
     private final com.fooddelivery.orders.client.CoreServiceClient coreServiceClient;
 
+    /**
+     * Giảm giá do QUÁN chịu (chỉ phần này trừ vào tiền món quán nhận).
+     * Web checkout lưu tách shop1Discount / platformDiscount trong deliveryAddress; mã của sàn (vd. freeship)
+     * do sàn chịu nên không trừ vào tiền của quán. Đơn cũ không có thông tin tách → dùng tổng giảm giá.
+     */
+    public static BigDecimal shopDiscountOf(Order order) {
+        java.util.Map<String, Object> addr = order.getDeliveryAddress();
+        if (addr != null && (addr.containsKey("shop1Discount") || addr.containsKey("platformDiscount"))) {
+            BigDecimal d = BigDecimal.ZERO;
+            for (String k : new String[]{"shop1Discount", "shop2Discount"}) {
+                Object v = addr.get(k);
+                if (v != null) {
+                    try { d = d.add(new BigDecimal(v.toString())); } catch (Exception ignored) {}
+                }
+            }
+            return d;
+        }
+        return order.getDiscountAmount() != null ? order.getDiscountAmount() : BigDecimal.ZERO;
+    }
+
     @Transactional
     public void generateRemittanceIfApplicable(Order order) {
         if (order.getPaymentMethod() != PaymentMethod.COD) return;
@@ -178,8 +198,7 @@ public class CodRemittanceService {
             }
         } else {
             // Đơn 1 quán: Tiền món hoàn về cho quán (không bao gồm phí ship của shipper)
-            BigDecimal discount = order.getDiscountAmount() != null ? order.getDiscountAmount() : BigDecimal.ZERO;
-            shop1Amount = order.getSubtotal().subtract(discount).max(BigDecimal.ZERO);
+            shop1Amount = order.getSubtotal().subtract(shopDiscountOf(order)).max(BigDecimal.ZERO);
         }
 
         CodRemittance remittance = CodRemittance.builder()
@@ -187,13 +206,14 @@ public class CodRemittanceService {
                 .orderCode(order.getOrderCode())
                 .shopId(shop1Id)
                 .shipperId(shipperId)
-                .amount(order.getTotalAmount())
+                // Shipper chỉ nộp TIỀN MÓN cho quán; phí ship là của shipper (giữ lại), phí dùng app trừ vào ví shipper
+                .amount(shop1Amount.add(shop2Amount))
                 .status("PENDING")
                 .isMultiShop(isMultiShop)
                 .shop2Id(shop2Id)
                 .shop1Name(shop1Name)
                 .shop2Name(shop2Name)
-                .shop1Amount(isMultiShop ? shop1Amount : null)
+                .shop1Amount(shop1Amount)
                 .shop2Amount(isMultiShop ? shop2Amount : null)
                 .build();
 

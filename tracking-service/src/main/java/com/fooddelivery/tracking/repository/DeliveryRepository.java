@@ -13,6 +13,14 @@ import java.util.Optional;
 @Repository
 public interface DeliveryRepository extends JpaRepository<Delivery, Long> {
 
+    /** Khoá dòng (SELECT ... FOR UPDATE) để 2 shipper bấm nhận cùng lúc không cùng nhận 1 đơn. */
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT d FROM Delivery d WHERE d.id = :id")
+    Optional<Delivery> findByIdForUpdate(@Param("id") Long id);
+
+    /** Chuyến giao thiếu phương thức thanh toán HOẶC thiếu phí ship / quãng đường (đơn cũ) → cần bù từ order-service. */
+    List<Delivery> findByPaymentMethodIsNullOrShippingFeeIsNullOrDistanceKmIsNull();
+
     Optional<Delivery> findByOrderId(Long orderId);
 
     java.util.List<Delivery> findByPaymentMethodIsNull();

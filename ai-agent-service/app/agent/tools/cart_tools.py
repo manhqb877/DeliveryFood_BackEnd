@@ -164,6 +164,34 @@ async def handle_add_to_cart(tool_input: Dict[str, Any], state: SessionState) ->
     if found_shop_id:
         state.cart.shop_id = str(found_shop_id)
 
+    # Món + ghi chú đã có trong giỏ → cộng dồn vào dòng cũ (backend cũng cộng dồn cùng 1 dòng)
+    add_note = (tool_input.get("note") or "").strip()
+    existing = next(
+        (i for i in state.cart.items
+         if str(i.item_id) == str(tool_input["item_id"]) and (i.note or "").strip() == add_note),
+        None,
+    )
+    if existing is not None:
+        new_qty = int(existing.quantity) + int(tool_input["quantity"])
+        synced = await _sync_line_to_backend(state, existing, new_qty)
+        existing.quantity = new_qty
+        state.order_confirmed = False
+        state.cart_updated = True
+        state.rotate_idempotency_key()
+        res = {
+            "success": True,
+            "cart_item_id": existing.cart_item_id,
+            "item_name": existing.item_name or item_name,
+            "unit_price": existing.unit_price,
+            "quantity": new_qty,
+            "subtotal": existing.unit_price * new_qty,
+            "message": f"Món đã có trong giỏ — cập nhật {existing.item_name or item_name} thành {new_qty} phần",
+            "cart_total_items": len(state.cart.items),
+        }
+        if not synced:
+            res["warning"] = "Giỏ hàng trên web có thể chưa được cập nhật — hãy báo khách kiểm tra lại giỏ hàng."
+        return res
+
     new_item = CartItem(
         item_id=str(tool_input["item_id"]),
         quantity=tool_input["quantity"],

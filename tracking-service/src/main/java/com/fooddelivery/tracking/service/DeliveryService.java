@@ -36,9 +36,27 @@ public class DeliveryService {
      * Lấy tất cả đơn hàng đang chờ shipper nhận (PENDING, chưa có shipper).
      */
     public List<DeliveryResponse> getAvailableDeliveries() {
-        return deliveryRepository.findAvailableDeliveries().stream()
-                .map(this::toResponse)
-                .collect(Collectors.toList());
+        return getAvailableDeliveries(null);
+    }
+
+    /**
+     * Đơn chờ nhận + ƯỚC TÍNH thu nhập thực nhận (phí ship − % phí dùng app của shipper đang xem),
+     * để thẻ "Cước" khớp với số tiền shipper nhận sau khi nhận đơn. Không lưu DB (chốt khi accept).
+     */
+    public List<DeliveryResponse> getAvailableDeliveries(Long shipperId) {
+        List<Delivery> list = deliveryRepository.findAvailableDeliveries();
+        BigDecimal rate = list.isEmpty() ? null : fetchShipperAppFeeRate(shipperId);
+        return list.stream().map(d -> {
+            DeliveryResponse r = toResponse(d);
+            if (d.getShipperEarning() == null && rate != null) {
+                BigDecimal fee = effectiveShippingFee(d);
+                BigDecimal appFee = fee.multiply(rate).divide(new BigDecimal("100"), 0, java.math.RoundingMode.HALF_UP);
+                r.setShipperAppFeeRate(rate);
+                r.setShipperAppFee(appFee);
+                r.setShipperEarning(fee.subtract(appFee));
+            }
+            return r;
+        }).collect(Collectors.toList());
     }
 
     /**
@@ -171,10 +189,14 @@ public class DeliveryService {
      */
     @Transactional
     public DeliveryResponse acceptDelivery(Long deliveryId, Long shipperId) {
-        Delivery delivery = deliveryRepository.findById(deliveryId)
+        Delivery delivery = deliveryRepository.findByIdForUpdate(deliveryId)
                 .orElseThrow(() -> new RuntimeException("Không tìm thấy đơn hàng: " + deliveryId));
 
         if (delivery.getStatus() != DeliveryStatus.PENDING) {
+            // Cùng shipper bấm lặp (mạng chậm) → trả lại kết quả, không báo lỗi oan
+            if (shipperId != null && shipperId.equals(delivery.getShipperId())) {
+                return toResponse(delivery);
+            }
             throw new IllegalStateException("Đơn hàng này đã được nhận bởi shipper khác");
         }
 
@@ -236,6 +258,12 @@ public class DeliveryService {
      */
     @Transactional
     public DeliveryResponse completeDelivery(Long deliveryId, Long shipperId, CompleteDeliveryRequest req) {
+        // Bấm lặp / app gửi lại sau timeout: đơn đã giao xong bởi chính shipper này → trả kết quả, không ghi nhận lần 2
+        Delivery existing = deliveryRepository.findById(deliveryId).orElse(null);
+        if (existing != null && existing.getStatus() == DeliveryStatus.DELIVERED
+                && shipperId != null && shipperId.equals(existing.getShipperId())) {
+            return toResponse(existing);
+        }
         Delivery delivery = getAndValidate(deliveryId, shipperId);
         delivery.setStatus(DeliveryStatus.DELIVERED);
         delivery.setDeliveredAt(OffsetDateTime.now());
@@ -250,7 +278,11 @@ public class DeliveryService {
 
         // Gọi sang order-service để báo "DELIVERED"
         try {
-            org.springframework.web.client.RestTemplate restTemplate = new org.springframework.web.client.RestTemplate();
+            org.springframework.http.client.SimpleClientHttpRequestFactory rf =
+                    new org.springframework.http.client.SimpleClientHttpRequestFactory();
+            rf.setConnectTimeout(3000);
+            rf.setReadTimeout(8000);
+            org.springframework.web.client.RestTemplate restTemplate = new org.springframework.web.client.RestTemplate(rf);
             java.util.Map<String, String> body = new java.util.HashMap<>();
             body.put("status", "DELIVERED");
             body.put("actorType", "SHIPPER");

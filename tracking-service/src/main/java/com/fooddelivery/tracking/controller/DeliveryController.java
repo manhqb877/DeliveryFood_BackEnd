@@ -27,8 +27,9 @@ public class DeliveryController {
      * Lấy danh sách đơn hàng đang chờ Shipper nhận.
      */
     @GetMapping("/deliveries/available")
-    public ResponseEntity<List<DeliveryResponse>> getAvailableDeliveries() {
-        return ResponseEntity.ok(deliveryService.getAvailableDeliveries());
+    public ResponseEntity<List<DeliveryResponse>> getAvailableDeliveries(
+            @RequestParam(value = "shipperId", required = false) Long shipperId) {
+        return ResponseEntity.ok(deliveryService.getAvailableDeliveries(shipperId));
     }
 
     /**

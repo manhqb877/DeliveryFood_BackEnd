@@ -26,7 +26,7 @@ spring:
 
   data:
     mongodb:
-      uri: mongodb+srv://lananhhii121_db_user:lananh123@delivery-system.1fh7sey.mongodb.net/tracking_geo_db?retryWrites=true&w=majority&appName=Delivery-system
+      uri: mongodb+srv://lananhhii121_db_user:lananh123@delivery-system.1fh7sey.mongodb.net/tracking_geo_db?retryWrites=true&w=majority&appName=Delivery-system&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000
     redis:
       host: redis
       port: 6379

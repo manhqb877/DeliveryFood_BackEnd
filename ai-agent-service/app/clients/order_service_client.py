@@ -37,7 +37,7 @@ class OrderServiceClient:
             params["lat"] = lat
             params["lng"] = lng
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
                 resp = await client.get(f"{self.base_url}/orders/delivery-fee/quote", params=params)
                 if resp.status_code == 200:
                     return resp.json()
@@ -104,6 +104,72 @@ class OrderServiceClient:
                 except Exception as ex:
                     logger.warning(f"[OrderClient] Error syncing item {it} to cart: {ex}")
         return cart_id
+
+    async def reconcile_cart_for_order(
+        self,
+        shop_id: int,
+        items: List[Dict[str, Any]],
+        user_id: Optional[int] = None,
+        guest_session_id: Optional[int] = None,
+    ) -> Optional[int]:
+        """
+        Đưa giỏ thật ở order-service về ĐÚNG số lượng chatbot đã báo cho khách rồi trả cartId.
+        POST /carts/items là phép CỘNG DỒN, nên không được gửi lại cả giỏ lúc đặt đơn
+        (lỗi cũ: giỏ 1 phần bị cộng thành 2 phần). Ở đây: có dòng thì PATCH đúng số lượng,
+        thiếu thì POST, dòng thừa trong giỏ của quán đó thì xoá.
+        """
+        params = self._owner_params(user_id, guest_session_id)
+        if not params:
+            return await self.sync_cart_to_order_service(shop_id, items, user_id, guest_session_id)
+
+        # Gộp các dòng trùng món + ghi chú trong giỏ AI
+        wanted: Dict[tuple, Dict[str, Any]] = {}
+        for it in items:
+            key = (str(it.get("item_id")), (it.get("note") or "").strip())
+            if key in wanted:
+                wanted[key]["quantity"] = int(wanted[key]["quantity"]) + int(it.get("quantity") or 1)
+            else:
+                wanted[key] = {**it, "quantity": int(it.get("quantity") or 1)}
+
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.get(f"{self.base_url}/carts/all", params=params, headers=_headers(self.jwt))
+            carts = (resp.json().get("data") or []) if resp.status_code == 200 else []
+
+        wanted_ids = {k[0] for k in wanted}
+        target = next((c for c in carts if str(c.get("shopId")) == str(shop_id)), None)
+        if target is None:
+            target = next(
+                (c for c in carts if any(str(ci.get("itemId")) in wanted_ids for ci in (c.get("items") or []))),
+                None,
+            )
+
+        if target is None:
+            return await self.sync_cart_to_order_service(shop_id, list(wanted.values()), user_id, guest_session_id)
+
+        lines = list(target.get("items") or [])
+        used: set = set()
+        to_add: List[Dict[str, Any]] = []
+        for (item_id, note), it in wanted.items():
+            cands = [ci for ci in lines if str(ci.get("itemId")) == item_id and ci.get("id") not in used]
+            same = [ci for ci in cands if (ci.get("itemNote") or "").strip() == note]
+            line = (same or cands or [None])[0]
+            if line is None:
+                to_add.append(it)
+                continue
+            used.add(line.get("id"))
+            if int(line.get("quantity") or 0) != int(it["quantity"]):
+                await self.update_backend_cart_item(
+                    int(line["id"]), int(it["quantity"]), user_id=user_id, guest_session_id=guest_session_id
+                )
+        for ci in lines:
+            if ci.get("id") not in used:
+                await self.remove_backend_cart_item(int(ci["id"]), user_id=user_id, guest_session_id=guest_session_id)
+        if to_add:
+            added_cart = await self.sync_cart_to_order_service(
+                int(target.get("shopId") or shop_id), to_add, user_id, guest_session_id
+            )
+            return added_cart or target.get("id")
+        return target.get("id")
 
     # ── Đồng bộ sửa/xoá dòng giỏ hàng với order-service ─────────────────
     def _owner_params(self, user_id: Optional[int], guest_session_id: Optional[int]) -> Dict[str, Any]:
@@ -243,7 +309,7 @@ class OrderServiceClient:
 
         # 2. Nếu chưa có cart_id từ order-service, tự động sync các món vào order-service để lấy cartId
         if not cart_id and items and shop_id:
-            cart_id = await self.sync_cart_to_order_service(
+            cart_id = await self.reconcile_cart_for_order(
                 shop_id=shop_id,
                 items=items,
                 user_id=user_id,

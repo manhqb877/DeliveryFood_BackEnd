@@ -282,17 +282,29 @@ async def _run_gemini_turn(user_message: str, state: SessionState, system_prompt
     # Model ưu tiên từ cấu hình, sau đó các model dự phòng
     candidate_models = []
     # (đã test 12/2026: 2.5-* và *-latest bị Google gỡ → 404)
-    for m in [settings.llm_model, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
-              "gemini-3.5-flash", "gemini-3.8-flash"]:
+    # 2 model "lite" (15 RPM / 500 RPD mỗi key) đứng trước; các model flash thường chỉ 5 RPM / 20 RPD
+    for m in ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", settings.llm_model,
+              "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash"]:
         if m and m not in candidate_models:
             candidate_models.append(m)
 
     last_err = None
     n = len(keys)
-    for k_off in range(n):
-        k_idx = (_gemini_key_cursor + k_off) % n
-        client = genai.Client(api_key=keys[k_idx])
-        for model_name in candidate_models:
+    # Thứ tự thử: model lite #1 trên mọi key → model lite #2 trên mọi key → model khác.
+    # Quota (429) tính riêng theo từng model + key nên hết quota chỉ chuyển cặp kế tiếp.
+    bad_keys: set = set()
+    clients: dict = {}
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + 34  # web chờ tối đa 45s (còn thời gian cho tool/mạng chậm)
+    for model_name in candidate_models:
+        for k_off in range(n):
+            k_idx = (_gemini_key_cursor + k_off) % n
+            if k_idx in bad_keys:
+                continue
+            remaining = deadline - loop.time()
+            if remaining < 3:
+                break
+            client = clients.get(k_idx) or clients.setdefault(k_idx, genai.Client(api_key=keys[k_idx]))
             try:
                 logger.info(f"[Orchestrator Gemini] key#{k_idx + 1}/{n} model={model_name}")
                 chat = client.aio.chats.create(
@@ -304,7 +316,7 @@ async def _run_gemini_turn(user_message: str, state: SessionState, system_prompt
                         max_output_tokens=1024,
                     ),
                 )
-                response = await asyncio.wait_for(chat.send_message(user_message), timeout=45)
+                response = await asyncio.wait_for(chat.send_message(user_message), timeout=min(26, remaining))
                 final_text = response.text or ""
                 if not final_text.strip() and effects:
                     final_text = "✅ Mình đã thực hiện xong yêu cầu. Bạn xem giỏ hàng/đơn hàng để kiểm tra nhé."
@@ -322,11 +334,11 @@ async def _run_gemini_turn(user_message: str, state: SessionState, system_prompt
                            ") nhưng AI gặp lỗi khi trả lời. Bạn kiểm tra lại giỏ hàng/đơn hàng giúp mình nhé.")
                     state.conversation_history.append(AgentTurn(role="assistant", content=msg))
                     return msg
-                if _is_key_error(err_str) or _is_quota_error(err_str):
-                    break  # key hỏng / hết quota → đổi sang key tiếp theo
-                continue  # model không tồn tại / 503 / timeout → thử model khác
+                if _is_key_error(err_str):
+                    bad_keys.add(k_idx)  # key hỏng → bỏ key này cho các model sau
+                continue  # hết quota / 503 / timeout → thử key kế tiếp rồi model kế tiếp
 
-    if last_err is not None and _is_key_error(str(last_err)):
+    if n and len(bad_keys) == n:
         return "⚠️ **Lỗi xác thực:** Tất cả Gemini API Key đều không hợp lệ. Vui lòng kiểm tra lại key."
     return f"⚠️ Hệ thống AI hiện đang bận hoặc quá tải quota ({str(last_err)[:120]}). Vui lòng thử lại sau giây lát."
 

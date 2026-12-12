@@ -59,6 +59,7 @@ payment:
     account-number: ${SEPAY_ACCOUNT_NUMBER:025452790502}
     account-holder: ${SEPAY_ACCOUNT_HOLDER:NGUYEN THAI AN}
     api-token: ${SEPAY_API_TOKEN:}
+    webhook-api-key: ${SEPAY_WEBHOOK_API_KEY:}
 
 order:
   service:
